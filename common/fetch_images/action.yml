@@ -1,0 +1,277 @@
+name: fetch_images
+description: Check the list of Zot images, check each manifest and download the images with skopeo into OCI directories under $SP_DIR/images, never fails the job after the list is checked
+
+inputs:
+  images:
+    description: Images to download, separated by spaces or new lines, zot.homelab/<path>[:<tag>]@sha256:<digest>, empty is an error of trivy_image
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch images
+      shell: bash
+      env:
+        IMAGES: ${{ inputs.images }}
+      run: |
+        set -euo pipefail
+
+        sp_dir="${SP_DIR:?SP_DIR is not set, common/prepare did not run}"
+        images_dir="${sp_dir}/images"
+        work_dir="${sp_dir}/fetch"
+        list_file="${images_dir}/list.json"
+        entries="${work_dir}/entries.jsonl"
+        rm -rf "$images_dir" "$work_dir"
+        mkdir -p "$images_dir" "$work_dir"
+        : > "$entries"
+
+        max_images=10
+        max_image_bytes=2147483648
+        max_total_bytes=8589934592
+        free_space_margin=2147483648
+
+        list_status=error
+        list_reason="fetch failed"
+        list_line=0
+        finished=0
+        count=0
+        fetched=0
+        total_declared=0
+
+        write_list() {
+          set +e
+          local status=$list_status reason=$list_reason line=$list_line
+          if [ "$finished" -ne 1 ]; then
+            status=error
+            reason="fetch failed"
+            line=0
+          fi
+          jq -s --arg status "$status" --arg reason "$reason" --argjson line "$line" \
+            '{status: $status, reason: $reason, line: $line, images: .}' "$entries" > "${list_file}.tmp" \
+            && mv -f "${list_file}.tmp" "$list_file"
+          rm -rf "$work_dir"
+        }
+        trap write_list EXIT
+
+        show() {
+          { LC_ALL=C tr -cd '\11\12\40-\176' | head -n "$2" | cut -c1-300 | sed -e 's/#\{2,\}\[/#[/g' -e "s/^/  $1: /"; } || true
+        }
+
+        reject() {
+          list_status=error
+          list_reason=$1
+          list_line=$2
+          finished=1
+          if [ "$2" -gt 0 ]; then
+            echo "::error::trivy_image list rejected: $1 on line $2"
+          else
+            echo "::error::trivy_image list rejected: $1"
+          fi
+          exit 0
+        }
+
+        component='[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*'
+        tag='[A-Za-z0-9_][A-Za-z0-9._-]{0,127}'
+        ref_pattern='^zot\.homelab/'"${component}(/${component})*(:${tag})?"'@sha256:[0-9a-f]{64}$'
+        digest_pattern='^sha256:[0-9a-f]{64}$'
+
+        refs=()
+        repos=()
+        digests=()
+        keys=$'\n'
+        line_no=0
+        while IFS= read -r line || [ -n "$line" ]; do
+          line_no=$((line_no + 1))
+          read -ra tokens <<< "$line"
+          for token in ${tokens[@]+"${tokens[@]}"}; do
+            if [ "${#token}" -gt 400 ] || [[ "$token" != */* ]]; then
+              reject "invalid ref format" "$line_no"
+            fi
+            if [ "${token%%/*}" != zot.homelab ]; then
+              reject "registry not allowed" "$line_no"
+            fi
+            if ! [[ "$token" =~ $ref_pattern ]]; then
+              reject "invalid ref format" "$line_no"
+            fi
+            digest="${token##*@}"
+            name="${token%@*}"
+            if [[ "${name##*/}" == *:* ]]; then
+              name="${name%:*}"
+            fi
+            case "$keys" in
+              *$'\n'"${name}@${digest}"$'\n'*)
+                echo "::notice::images-for-scan line ${line_no} repeats an image that is already in the list, it is scanned once"
+                continue
+                ;;
+            esac
+            if [ "$count" -ge "$max_images" ]; then
+              reject "too many images" "$line_no"
+            fi
+            keys="${keys}${name}@${digest}"$'\n'
+            refs+=("$token")
+            repos+=("$name")
+            digests+=("$digest")
+            count=$((count + 1))
+          done
+        done < <(printf '%s' "$IMAGES" | tr -d '\r')
+
+        if [ "$count" -eq 0 ]; then
+          reject "images-for-scan is empty" 0
+        fi
+        list_status=ok
+        list_reason=""
+
+        skopeo_present=1
+        if ! command -v skopeo > /dev/null; then
+          skopeo_present=0
+          echo "::warning::skopeo is not installed on the runner, no image is downloaded"
+        fi
+
+        classify() {
+          jq -r '
+            def configs: ["application/vnd.oci.image.config.v1+json", "application/vnd.docker.container.image.v1+json"];
+            def layers: ["application/vnd.oci.image.layer.v1.tar", "application/vnd.oci.image.layer.v1.tar+gzip", "application/vnd.oci.image.layer.v1.tar+zstd", "application/vnd.docker.image.rootfs.diff.tar.gzip", "application/vnd.docker.image.rootfs.foreign.diff.tar.gzip"];
+            if type != "object" then "not-image"
+            elif ((.config.mediaType // "") | IN(configs[]) | not) then "not-image"
+            elif ((.layers | type) != "array") then "not-image"
+            elif ([.layers[] | (.mediaType // "") | select(IN(layers[]) | not)] | length) > 0 then "not-image"
+            elif ((.config.size | type) != "number") or ([.layers[] | .size | select(type != "number" or . < 0)] | length) > 0 or .config.size < 0 then "not-image"
+            else "image" end' "$1" 2> /dev/null || echo not-image
+        }
+
+        free_bytes() {
+          local kib
+          kib=$(df -Pk "$1" 2> /dev/null | tail -n 1 | tr -s ' ' | cut -d' ' -f4) || kib=""
+          if [[ "$kib" =~ ^[0-9]+$ ]]; then
+            echo $((kib * 1024))
+          else
+            echo 0
+          fi
+        }
+
+        fetch_one() {
+          local n=$1 name=$2 digest=$3
+          local dir="${images_dir}/${n}"
+          local raw="${work_dir}/manifest-${n}.json" child_raw="${work_dir}/child-${n}.json" err="${work_dir}/skopeo-${n}.err"
+          local manifest_file child declared free used upper start rc
+          f_status=error
+          f_reason=""
+          f_manifest=$digest
+          f_size=0
+          f_disk=0
+          f_seconds=0
+
+          if [ "$skopeo_present" -ne 1 ]; then
+            f_reason="skopeo missing"
+            return 0
+          fi
+
+          rc=0
+          timeout 60 skopeo inspect --raw "docker://${name}@${digest}" > "$raw" 2> "$err" || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            tail -n 5 "$err" | show skopeo 5
+            f_reason="fetch failed"
+            return 0
+          fi
+
+          manifest_file=$raw
+          if jq -e '(.manifests | type) == "array"' "$raw" > /dev/null 2>&1; then
+            child=$(jq -r '[.manifests[] | select(.platform.os == "linux" and .platform.architecture == "amd64")][0].digest // empty' "$raw" 2> /dev/null) || child=""
+            if ! [[ "$child" =~ $digest_pattern ]]; then
+              f_reason="no linux/amd64 image"
+              return 0
+            fi
+            rc=0
+            timeout 60 skopeo inspect --raw "docker://${name}@${child}" > "$child_raw" 2> "$err" || rc=$?
+            if [ "$rc" -ne 0 ]; then
+              tail -n 5 "$err" | show skopeo 5
+              f_reason="fetch failed"
+              return 0
+            fi
+            manifest_file=$child_raw
+            f_manifest=$child
+          fi
+
+          if [ "$(classify "$manifest_file")" != image ]; then
+            f_reason="not a container image"
+            return 0
+          fi
+          declared=$(jq '[.config.size] + [.layers[].size] | add' "$manifest_file" 2> /dev/null) || declared=""
+          if ! [[ "$declared" =~ ^[0-9]+$ ]]; then
+            f_reason="not a container image"
+            return 0
+          fi
+          if [ "${#declared}" -gt 15 ]; then
+            f_reason="too large"
+            return 0
+          fi
+          f_size=$declared
+          if [ "$declared" -gt "$max_image_bytes" ] || [ $((total_declared + declared)) -gt "$max_total_bytes" ]; then
+            f_reason="too large"
+            return 0
+          fi
+          free=$(free_bytes "$images_dir")
+          if [ "$free" -lt $((declared * 2 + free_space_margin)) ]; then
+            f_reason="too large"
+            return 0
+          fi
+
+          rm -rf "$dir"
+          start=$SECONDS
+          rc=0
+          timeout 300 skopeo --override-os linux --override-arch amd64 copy "docker://${name}@${digest}" "oci:${dir}" > /dev/null 2> "$err" || rc=$?
+          f_seconds=$((SECONDS - start))
+          if [ "$rc" -ne 0 ]; then
+            tail -n 5 "$err" | show skopeo 5
+            rm -rf "$dir"
+            f_reason="fetch failed"
+            return 0
+          fi
+          if [ ! -f "${dir}/index.json" ] || ! jq -e '(.manifests | length) == 1' "${dir}/index.json" > /dev/null 2>&1; then
+            rm -rf "$dir"
+            f_reason="fetch failed"
+            return 0
+          fi
+          used=$(du -sb "$dir" 2> /dev/null | cut -f1) || used=""
+          if ! [[ "$used" =~ ^[0-9]+$ ]]; then
+            rm -rf "$dir"
+            f_reason="fetch failed"
+            return 0
+          fi
+          f_disk=$used
+          upper=$((declared + declared / 10 + 1048576))
+          if [ "$used" -lt "$declared" ] || [ "$used" -gt "$upper" ]; then
+            rm -rf "$dir"
+            f_reason="size mismatch"
+            return 0
+          fi
+
+          f_status=fetched
+          total_declared=$((total_declared + declared))
+        }
+
+        record() {
+          jq -nc --argjson index "$1" --arg ref "$2" --arg requested "$3" --arg manifest "$f_manifest" --arg status "$f_status" --arg reason "$f_reason" \
+            --argjson size "$f_size" --argjson disk "$f_disk" --argjson seconds "$f_seconds" \
+            '{index: $index, ref: $ref, requested_digest: $requested, manifest_digest: $manifest, status: $status, reason: $reason, size_bytes: $size, disk_bytes: $disk, fetch_seconds: $seconds}' >> "$entries"
+          echo "fetch[${1}/${count}]: ref=${2} status=${f_status} reason=${f_reason} size_bytes=${f_size} fetch_seconds=${f_seconds} disk_bytes=${f_disk}"
+        }
+
+        position=0
+        while [ "$position" -lt "$count" ]; do
+          n=$((position + 1))
+          fetch_one "$n" "${repos[$position]}" "${digests[$position]}" || {
+            f_status=error
+            f_reason="fetch failed"
+          }
+          rm -f "${work_dir}/manifest-${n}.json" "${work_dir}/child-${n}.json" "${work_dir}/skopeo-${n}.err"
+          if [ "$f_status" = fetched ]; then
+            fetched=$((fetched + 1))
+          fi
+          record "$n" "${refs[$position]}" "${digests[$position]}"
+          position=$n
+        done
+
+        echo "fetch: images=${count} fetched=${fetched} total_size_bytes=${total_declared}"
+        finished=1
