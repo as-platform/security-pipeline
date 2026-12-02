@@ -24,7 +24,7 @@ on:
         type: string
         default: security-pipeline-reports
       severity-threshold:
-        description: CRITICAL, HIGH, MEDIUM, LOW or INFO, kics findings and fixable trivy fs vulnerabilities of this severity and above are gated
+        description: CRITICAL, HIGH, MEDIUM, LOW or INFO, kics findings and fixable trivy fs and trivy image vulnerabilities of this severity and above are gated
         type: string
         default: HIGH
       image-gitleaks:
@@ -59,6 +59,14 @@ on:
         description: Skip trivy fs (SCA), it is off by default, set false for a repository with lockfiles
         type: boolean
         default: true
+      disable-trivy-image:
+        description: Skip trivy image (SCA of containers), it is off by default, set false and fill images-for-scan
+        type: boolean
+        default: true
+      images-for-scan:
+        description: Images for trivy image, separated by spaces or new lines, zot.homelab/<path>[:<tag>]@sha256:<digest>, at most 10, linux/amd64 only, an empty or invalid list makes trivy_image an error
+        type: string
+        default: ""
       raise-failure:
         description: Fail the job when any enabled tool errors or has gated findings
         type: boolean
@@ -79,16 +87,20 @@ on:
         description: Fail the job when trivy fs errors or has gated vulnerabilities
         type: boolean
         default: false
+      trivy-image-raise-failure:
+        description: Fail the job when trivy image errors or has gated vulnerabilities
+        type: boolean
+        default: false
     secrets:
       zot-user:
-        description: Zot user that can read golden/** and mirror/**
+        description: Zot user that can read golden/**, mirror/** and the Zot repositories listed in images-for-scan
         required: true
       zot-password:
         description: Password of the Zot user
         required: true
     outputs:
       results:
-        description: Compact JSON object per tool (gitleaks, kics, checkov, trivy_fs) with status (ok, error, skipped), findings, gated, incomplete and raise
+        description: Compact JSON object per tool (gitleaks, kics, checkov, trivy_fs, trivy_image) with status (ok, error, skipped), findings, gated, incomplete and raise
         value: ${{ jobs.security-pipeline.outputs.results }}
       verdict:
         description: fail when at least one tool tripped the gate or the job failed before the gate, otherwise pass
@@ -119,6 +131,10 @@ jobs:
           zot-user-set: ${{ secrets.zot-user != '' }}
           zot-password-set: ${{ secrets.zot-password != '' }}
           severity-threshold: ${{ inputs.severity-threshold }}
+
+      - name: Warn about an unused image list
+        if: ${{ inputs.disable-trivy-image && inputs.images-for-scan != '' }}
+        run: echo "::warning::images-for-scan is set, but disable-trivy-image is true, no image is scanned"
 
       - name: Zot login
         uses: as-platform/ci-templates/actions/zot-login@main
@@ -155,12 +171,26 @@ jobs:
         with:
           image: ${{ inputs.image-trivy }}
 
+      - name: Image trivy (image)
+        id: image-trivy-image
+        if: ${{ !inputs.disable-trivy-image }}
+        uses: as-platform/security-pipeline/common/image@main
+        with:
+          image: ${{ inputs.image-trivy }}
+
       - name: Trivy DB (zot)
         id: trivy-db-zot
-        if: ${{ !inputs.disable-trivy-fs }}
+        if: ${{ !inputs.disable-trivy-fs || !inputs.disable-trivy-image }}
         uses: as-platform/security-pipeline/common/trivy_db@main
         with:
           source: zot
+
+      - name: Fetch images
+        id: fetch-images
+        if: ${{ !inputs.disable-trivy-image }}
+        uses: as-platform/security-pipeline/common/fetch_images@main
+        with:
+          images: ${{ inputs.images-for-scan }}
 
       - name: Zot logout
         id: logout
@@ -188,7 +218,7 @@ jobs:
 
       - name: Trivy DB (public)
         id: trivy-db-public
-        if: ${{ !cancelled() && !inputs.disable-trivy-fs && steps.logout.outcome == 'success' && steps.image-trivy.outcome == 'success' && steps.trivy-db-zot.outputs.db-dir == '' }}
+        if: ${{ !cancelled() && steps.logout.outcome == 'success' && steps.trivy-db-zot.outputs.db-dir == '' && ((!inputs.disable-trivy-fs && steps.image-trivy.outcome == 'success') || (!inputs.disable-trivy-image && steps.image-trivy-image.outcome == 'success')) }}
         uses: as-platform/security-pipeline/common/trivy_db@main
         with:
           source: public
@@ -202,6 +232,16 @@ jobs:
           db-source: ${{ steps.trivy-db-zot.outputs.db-source || steps.trivy-db-public.outputs.db-source }}
           severity-threshold: ${{ inputs.severity-threshold }}
 
+      - name: Trivy image
+        if: ${{ !cancelled() && !inputs.disable-trivy-image && steps.logout.outcome == 'success' }}
+        uses: as-platform/security-pipeline/tools/SCA_CONTAINERS/trivy_image@main
+        with:
+          container-id: ${{ steps.image-trivy-image.outputs.container-id }}
+          db-dir: ${{ steps.trivy-db-zot.outputs.db-dir || steps.trivy-db-public.outputs.db-dir }}
+          db-source: ${{ steps.trivy-db-zot.outputs.db-source || steps.trivy-db-public.outputs.db-source }}
+          severity-threshold: ${{ inputs.severity-threshold }}
+          repository: ${{ inputs.repository }}
+
       - name: Quality gate
         id: gate
         if: ${{ always() }}
@@ -212,11 +252,13 @@ jobs:
           disable-kics: ${{ inputs.disable-kics }}
           disable-checkov: ${{ inputs.disable-checkov }}
           disable-trivy-fs: ${{ inputs.disable-trivy-fs }}
+          disable-trivy-image: ${{ inputs.disable-trivy-image }}
           raise-failure: ${{ inputs.raise-failure }}
           gitleaks-raise-failure: ${{ inputs.gitleaks-raise-failure }}
           kics-raise-failure: ${{ inputs.kics-raise-failure }}
           checkov-raise-failure: ${{ inputs.checkov-raise-failure }}
           trivy-fs-raise-failure: ${{ inputs.trivy-fs-raise-failure }}
+          trivy-image-raise-failure: ${{ inputs.trivy-image-raise-failure }}
           job-status: ${{ job.status }}
 
       - name: Enforce the gate
@@ -241,8 +283,9 @@ jobs:
           CONTAINER_KICS: ${{ steps.image-kics.outputs.container-id }}
           CONTAINER_CHECKOV: ${{ steps.image-checkov.outputs.container-id }}
           CONTAINER_TRIVY: ${{ steps.image-trivy.outputs.container-id }}
+          CONTAINER_TRIVY_IMAGE: ${{ steps.image-trivy-image.outputs.container-id }}
         run: |
-          for container in "$CONTAINER_GITLEAKS" "$CONTAINER_KICS" "$CONTAINER_CHECKOV" "$CONTAINER_TRIVY"; do
+          for container in "$CONTAINER_GITLEAKS" "$CONTAINER_KICS" "$CONTAINER_CHECKOV" "$CONTAINER_TRIVY" "$CONTAINER_TRIVY_IMAGE"; do
             if [ -n "$container" ] && ! buildah rm "$container" > /dev/null; then
               echo "::warning::could not remove the container ${container}"
             fi
@@ -254,3 +297,11 @@ jobs:
           if [ -n "${SP_DIR:-}" ]; then
             rm -rf "${SP_DIR}/trivy-cache"
           fi
+
+      - name: Remove the scan images
+        if: ${{ always() }}
+        run: |
+          if [ -n "${SP_DIR:-}" ]; then
+            rm -rf "${SP_DIR}/images" "${SP_DIR}/fetch" "${SP_DIR}/canary" "${SP_DIR}/trivy_image-tmp" "${SP_DIR}/image-reports"
+          fi
+          buildah rmi --force localhost/security-pipeline-canary > /dev/null 2>&1 || true
