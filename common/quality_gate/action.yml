@@ -17,8 +17,12 @@ inputs:
   disable-trivy-fs:
     description: "'true' when trivy fs is disabled"
     required: true
+  disable-trivy-image:
+    description: "'false' when trivy image is enabled, anything else, including an empty value, means it is disabled"
+    required: false
+    default: "true"
   raise-failure:
-    description: "'true' makes every enabled tool trip the gate on an error or on gated findings, trivy fs only when it is enabled"
+    description: "'true' makes every enabled tool trip the gate on an error or on gated findings, trivy fs and trivy image only when they are enabled"
     required: true
   gitleaks-raise-failure:
     description: "'true' makes gitleaks trip the gate"
@@ -32,6 +36,10 @@ inputs:
   trivy-fs-raise-failure:
     description: "'true' makes trivy fs trip the gate"
     required: true
+  trivy-image-raise-failure:
+    description: "'true' makes trivy image trip the gate"
+    required: false
+    default: "false"
   job-status:
     description: job.status at the moment of the call, anything but success means the job failed before the gate
     required: true
@@ -56,25 +64,35 @@ runs:
         DISABLE_KICS: ${{ inputs.disable-kics }}
         DISABLE_CHECKOV: ${{ inputs.disable-checkov }}
         DISABLE_TRIVY_FS: ${{ inputs.disable-trivy-fs }}
+        DISABLE_TRIVY_IMAGE: ${{ inputs.disable-trivy-image }}
         RAISE_FAILURE: ${{ inputs.raise-failure }}
         GITLEAKS_RAISE_FAILURE: ${{ inputs.gitleaks-raise-failure }}
         KICS_RAISE_FAILURE: ${{ inputs.kics-raise-failure }}
         CHECKOV_RAISE_FAILURE: ${{ inputs.checkov-raise-failure }}
         TRIVY_FS_RAISE_FAILURE: ${{ inputs.trivy-fs-raise-failure }}
+        TRIVY_IMAGE_RAISE_FAILURE: ${{ inputs.trivy-image-raise-failure }}
         JOB_STATUS: ${{ inputs.job-status }}
       run: |
         set -euo pipefail
 
         results_dir="${SP_DIR:-}/results"
 
-        declare -A practice=([gitleaks]=SAST/SECRETS [kics]=SAST/IAC [checkov]=SAST/IAC [trivy_fs]=SCA)
-        declare -A disabled=([gitleaks]="$DISABLE_GITLEAKS" [kics]="$DISABLE_KICS" [checkov]="$DISABLE_CHECKOV" [trivy_fs]="$DISABLE_TRIVY_FS")
-        declare -A global_raise=([gitleaks]="$RAISE_FAILURE" [kics]="$RAISE_FAILURE" [checkov]="$RAISE_FAILURE" [trivy_fs]="$RAISE_FAILURE")
-        declare -A tool_raise=([gitleaks]="$GITLEAKS_RAISE_FAILURE" [kics]="$KICS_RAISE_FAILURE" [checkov]="$CHECKOV_RAISE_FAILURE" [trivy_fs]="$TRIVY_FS_RAISE_FAILURE")
-        declare -A basis=([gitleaks]=any [kics]=">= ${SEVERITY_THRESHOLD}" [checkov]=any [trivy_fs]=">= ${SEVERITY_THRESHOLD}")
+        trivy_image_disabled=true
+        if [ "$DISABLE_TRIVY_IMAGE" = false ]; then
+          trivy_image_disabled=false
+        fi
+
+        declare -A practice=([gitleaks]=SAST/SECRETS [kics]=SAST/IAC [checkov]=SAST/IAC [trivy_fs]=SCA [trivy_image]=SCA_CONTAINERS)
+        declare -A disabled=([gitleaks]="$DISABLE_GITLEAKS" [kics]="$DISABLE_KICS" [checkov]="$DISABLE_CHECKOV" [trivy_fs]="$DISABLE_TRIVY_FS" [trivy_image]="$trivy_image_disabled")
+        declare -A global_raise=([gitleaks]="$RAISE_FAILURE" [kics]="$RAISE_FAILURE" [checkov]="$RAISE_FAILURE" [trivy_fs]="$RAISE_FAILURE" [trivy_image]="$RAISE_FAILURE")
+        declare -A tool_raise=([gitleaks]="$GITLEAKS_RAISE_FAILURE" [kics]="$KICS_RAISE_FAILURE" [checkov]="$CHECKOV_RAISE_FAILURE" [trivy_fs]="$TRIVY_FS_RAISE_FAILURE" [trivy_image]="$TRIVY_IMAGE_RAISE_FAILURE")
+        declare -A basis=([gitleaks]=any [kics]=">= ${SEVERITY_THRESHOLD}" [checkov]=any [trivy_fs]=">= ${SEVERITY_THRESHOLD}" [trivy_image]=">= ${SEVERITY_THRESHOLD}")
 
         if [ "$DISABLE_TRIVY_FS" = true ]; then
           global_raise[trivy_fs]=false
+        fi
+        if [ "$trivy_image_disabled" = true ]; then
+          global_raise[trivy_image]=false
         fi
 
         results='{}'
@@ -90,7 +108,7 @@ runs:
           echo "| --- | --- | --- | --- | --- | --- |"
         } >> "$GITHUB_STEP_SUMMARY"
 
-        for tool in gitleaks kics checkov trivy_fs; do
+        for tool in gitleaks kics checkov trivy_fs trivy_image; do
           status=skipped
           findings=0
           gated=0
