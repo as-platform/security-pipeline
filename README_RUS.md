@@ -14,6 +14,54 @@ Reusable workflow для GitHub Actions: ищет в репозитории се
 
 По умолчанию инструменты только пишут отчёт: job остаётся зелёным, пока вы не включите падение. Ошибки подготовки — неверная подпись образа, неудачный вход в Zot, неподдерживаемое событие — роняют его всегда.
 
+## Структура репозитория
+
+```text
+.
+├── .github
+│   ├── workflows
+│   │   └── security-pipeline.yml
+│   └── actionlint.yaml
+├── common
+│   ├── fetch_images
+│   │   └── action.yml
+│   ├── image
+│   │   ├── action.yml
+│   │   └── cosign.pub
+│   ├── logout
+│   │   └── action.yml
+│   ├── prepare
+│   │   └── action.yml
+│   ├── quality_gate
+│   │   └── action.yml
+│   └── trivy_db
+│       └── action.yml
+├── examples
+│   ├── lvl_2_base.yml
+│   ├── lvl_5_blocking.yml
+│   └── scan_external_repo.yml
+├── tools
+│   ├── SAST
+│   │   ├── IAC
+│   │   │   ├── checkov
+│   │   │   │   └── action.yml
+│   │   │   └── kics
+│   │   │       └── action.yml
+│   │   └── SECRETS
+│   │       └── gitleaks
+│   │           └── action.yml
+│   ├── SCA
+│   │   └── trivy_fs
+│   │       └── action.yml
+│   └── SCA_CONTAINERS
+│       └── trivy_image
+│           └── action.yml
+├── LICENSE
+├── README_RUS.md
+├── README.md
+└── renovate.json
+```
+
 ## Установка
 
 Нужны раннер с метками self-hosted и homelab, на котором есть buildah, skopeo, cosign, jq и trivy, доступ к его runner group и секреты ZOT_USER и ZOT_PASSWORD.

@@ -14,6 +14,54 @@ Reusable GitHub Actions workflow that scans a repository for secrets, IaC miscon
 
 By default the tools only report: the job stays green until you ask it to fail. Setup errors, such as a bad image signature, a failed Zot login or an unsupported event, always fail it.
 
+## Repository structure
+
+```text
+.
+├── .github
+│   ├── workflows
+│   │   └── security-pipeline.yml
+│   └── actionlint.yaml
+├── common
+│   ├── fetch_images
+│   │   └── action.yml
+│   ├── image
+│   │   ├── action.yml
+│   │   └── cosign.pub
+│   ├── logout
+│   │   └── action.yml
+│   ├── prepare
+│   │   └── action.yml
+│   ├── quality_gate
+│   │   └── action.yml
+│   └── trivy_db
+│       └── action.yml
+├── examples
+│   ├── lvl_2_base.yml
+│   ├── lvl_5_blocking.yml
+│   └── scan_external_repo.yml
+├── tools
+│   ├── SAST
+│   │   ├── IAC
+│   │   │   ├── checkov
+│   │   │   │   └── action.yml
+│   │   │   └── kics
+│   │   │       └── action.yml
+│   │   └── SECRETS
+│   │       └── gitleaks
+│   │           └── action.yml
+│   ├── SCA
+│   │   └── trivy_fs
+│   │       └── action.yml
+│   └── SCA_CONTAINERS
+│       └── trivy_image
+│           └── action.yml
+├── LICENSE
+├── README_RUS.md
+├── README.md
+└── renovate.json
+```
+
 ## Install
 
 You need a runner labelled self-hosted and homelab with buildah, skopeo, cosign, jq and trivy, access to its runner group, and the secrets ZOT_USER and ZOT_PASSWORD.
