@@ -12,7 +12,7 @@ Reusable GitHub Actions workflow that scans a repository for secrets, IaC miscon
 | trivy fs    | vulnerable dependencies in lockfiles         | off     |
 | trivy image | vulnerable packages in the listed Zot images | off     |
 
-By default the tools only report: the job stays green until you ask it to fail.
+By default the tools only report: the job stays green until you ask it to fail. Setup errors, such as a bad image signature, a failed Zot login or an unsupported event, always fail it.
 
 ## Install
 
