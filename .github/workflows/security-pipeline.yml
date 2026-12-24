@@ -30,19 +30,19 @@ on:
       image-gitleaks:
         description: Pin of the gitleaks image, zot.homelab/golden/gitleaks:<YYYYMMDD-sha>@sha256:<digest>
         type: string
-        default: zot.homelab/golden/gitleaks:20261118-0dcd8e4@sha256:4b2786189367f5bfdc65de189a1586d8060c3d7d7a315ae7fceb5c94d4a8237f
+        default: zot.homelab/golden/gitleaks:20261224-a9a8836@sha256:24cc731daf3baa1663e409e975bea17a441a4c3f1ca6606e886837391c33b310
       image-kics:
         description: Pin of the kics image, zot.homelab/golden/kics:<YYYYMMDD-sha>@sha256:<digest>
         type: string
-        default: zot.homelab/golden/kics:20261118-0dcd8e4@sha256:2ad5e4a1b087142af161df599d307da2ef2f18a88c0b3d501c260a8493bf68b1
+        default: zot.homelab/golden/kics:20261224-a9a8836@sha256:b296938a52370d96464da4780f050e983b5c0ea1c8efbb16b44844d1c4b44888
       image-checkov:
         description: Pin of the checkov image, zot.homelab/golden/checkov:<YYYYMMDD-sha>@sha256:<digest>
         type: string
-        default: zot.homelab/golden/checkov:20261118-0dcd8e4@sha256:75f39563ee79f00b6a583dcbf2c089020a7ee25c01af11ad606ac313a86d2933
+        default: zot.homelab/golden/checkov:20261224-a9a8836@sha256:55016e13a58f100c064983645219638e989df1b5fbf7b3d22e9d9139d5c171d9
       image-trivy:
         description: Pin of the trivy image, zot.homelab/golden/trivy:<YYYYMMDD-sha>@sha256:<digest>
         type: string
-        default: zot.homelab/golden/trivy:20261118-0dcd8e4@sha256:a2208bb647d02762ae7fd5e904bb64cf8f0f8aa96d40bb81a925c5901d8e8a4a
+        default: zot.homelab/golden/trivy:20261224-a9a8836@sha256:30d4d8d85a5d7139040489d3df3b061c21b767b3e913ee35c181d377798a9c56
       disable-gitleaks:
         description: Skip gitleaks
         type: boolean
