@@ -64,7 +64,7 @@ on:
         type: boolean
         default: true
       images-for-scan:
-        description: Images for trivy image, separated by spaces or new lines, zot.homelab/<path>[:<tag>]@sha256:<digest>, at most 10, linux/amd64 only, an empty or invalid list makes trivy_image an error
+        description: Images for trivy image, separated by spaces or new lines, zot.homelab/<path>[:<tag>]@sha256:<digest>, at most 10, the linux/amd64 image of a multi-platform index, an empty or invalid list makes trivy_image an error
         type: string
         default: ""
       raise-failure:
@@ -290,6 +290,11 @@ jobs:
               echo "::warning::could not remove the container ${container}"
             fi
           done
+          if [ -n "${SP_DIR:-}" ] && [ -f "${SP_DIR}/trivy_image.containers" ]; then
+            while IFS= read -r container; do
+              buildah rm "$container" > /dev/null 2>&1 || true
+            done < "${SP_DIR}/trivy_image.containers"
+          fi
 
       - name: Remove the Trivy DB
         if: ${{ always() }}
@@ -302,6 +307,6 @@ jobs:
         if: ${{ always() }}
         run: |
           if [ -n "${SP_DIR:-}" ]; then
-            rm -rf "${SP_DIR}/images" "${SP_DIR}/fetch" "${SP_DIR}/canary" "${SP_DIR}/trivy_image-tmp" "${SP_DIR}/image-reports"
+            rm -rf "${SP_DIR}/images" "${SP_DIR}/fetch" "${SP_DIR}/canary" "${SP_DIR}/trivy_image-tmp" "${SP_DIR}/trivy_image-config" "${SP_DIR}/out/trivy_image" "${SP_DIR}/image-reports"
           fi
           buildah rmi --force localhost/security-pipeline-canary > /dev/null 2>&1 || true

@@ -30,6 +30,7 @@ runs:
         DB_SOURCE: ${{ inputs.db-source }}
         SEVERITY_THRESHOLD: ${{ inputs.severity-threshold }}
         REPOSITORY: ${{ inputs.repository }}
+        LC_ALL: C
       run: |
         set -euo pipefail
 
@@ -48,9 +49,11 @@ runs:
         canary_dir="${sp_dir}/canary"
         tmp_root="${sp_dir}/trivy_image-tmp"
         parts_dir="${sp_dir}/image-reports"
-        config="${out_dir}/trivy.config"
-        raw="${out_dir}/raw.json"
-        canary_raw="${out_dir}/canary.json"
+        config_dir="${sp_dir}/trivy_image-config"
+        config="${config_dir}/trivy.config"
+        empty_ignore="${config_dir}/empty.ignore"
+        containers_file="${sp_dir}/trivy_image.containers"
+        from_err="${sp_dir}/trivy_image.from.err"
         debug_log="${sp_dir}/trivy_image.debug"
         report="${sp_dir}/reports/trivy_image.json"
         result="${sp_dir}/results/trivy_image.json"
@@ -58,11 +61,16 @@ runs:
         ulimit_kib=4194304
         go_mem_limit=3GiB
         trivy_timeout=340s
+        inner_timeout=350
+        inner_grace=5
         outer_timeout=360
-        rm -rf "$out_dir" "$canary_dir" "$tmp_root" "$parts_dir"
-        rm -f "$debug_log" "$report" "$result"
-        mkdir -p "$out_dir" "$canary_dir" "$tmp_root" "$parts_dir"
+        outer_grace=30
+        run_tag="$$-${RANDOM}"
+        rm -rf "$out_dir" "$config_dir" "$canary_dir" "$tmp_root" "$parts_dir"
+        rm -f "$debug_log" "$from_err" "$report" "$result"
+        mkdir -p "$out_dir" "$config_dir" "$canary_dir" "$tmp_root" "$parts_dir"
         : > "$config"
+        : > "$empty_ignore"
 
         status=error
         rc=-1
@@ -76,6 +84,8 @@ runs:
         db_source="${DB_SOURCE:-none}"
         blocked=0
         canary_ctr=""
+        scan_ctr=""
+        scanner_image=""
         canary_built=0
         finished=0
 
@@ -113,6 +123,23 @@ runs:
           fi
         }
 
+        new_scanner() {
+          scan_ctr="security-pipeline-scan-${run_tag}-$1"
+          printf '%s\n' "$scan_ctr" >> "$containers_file"
+          if ! buildah from --pull=never --name "$scan_ctr" "$scanner_image" > /dev/null 2> "$from_err"; then
+            show buildah 8 < "$from_err"
+            scan_ctr=""
+            return 1
+          fi
+        }
+
+        drop_scanner() {
+          if [ -n "$scan_ctr" ] && ! buildah rm "$scan_ctr" > /dev/null 2>&1; then
+            echo "::warning::could not remove the scan container ${scan_ctr}"
+          fi
+          scan_ctr=""
+        }
+
         finish() {
           set +e
           if [ "$finished" -ne 1 ]; then
@@ -120,6 +147,7 @@ runs:
             images_error=$((images_error + images_total - processed))
             echo "::error::trivy_image did not finish, the status is error"
           fi
+          drop_scanner
           if [ -n "$canary_ctr" ]; then
             buildah rm "$canary_ctr" > /dev/null 2>&1
           fi
@@ -128,12 +156,14 @@ runs:
           fi
           build_report
           rm -rf "${images_dir:?}"/[0-9]*
-          rm -rf "$out_dir" "$canary_dir" "$tmp_root" "$parts_dir"
-          rm -f "$debug_log"
+          rm -rf "$out_dir" "$config_dir" "$canary_dir" "$tmp_root" "$parts_dir"
+          rm -f "$debug_log" "$from_err"
+          local root_free_kib
+          root_free_kib=$(df -Pk / 2> /dev/null | tail -n 1 | tr -s ' ' | cut -d' ' -f4)
           jq -n --arg status "$status" --argjson rc "$rc" --argjson findings "$findings" --argjson gated "$gated" --argjson incomplete "$incomplete" --argjson targets "$targets" \
             --argjson images "$images_total" --argjson images_error "$images_error" --arg db_source "$db_source" \
             '{tool: "trivy_image", practice: "SCA_CONTAINERS", status: $status, rc: $rc, findings: $findings, gated: $gated, incomplete: $incomplete, targets: $targets, images: $images, images_error: $images_error, db_source: $db_source, report: "trivy_image.json"}' > "$result"
-          echo "trivy_image: status=${status} images=${images_total} images_error=${images_error} findings=${findings} gated=${gated} incomplete=${incomplete} db_source=${db_source} $(memory_line)"
+          echo "trivy_image: status=${status} images=${images_total} images_error=${images_error} findings=${findings} gated=${gated} incomplete=${incomplete} db_source=${db_source} $(memory_line) root_free_kib=${root_free_kib:-n/a}"
         }
         trap finish EXIT
 
@@ -141,12 +171,12 @@ runs:
           echo "::warning::trivy does not load trivy.yaml from the scanned repository"
         fi
 
-        ignorefile=""
+        ignorefile="$empty_ignore"
         tree_ignore="${GITHUB_WORKSPACE}/.trivyignore"
         if [ -z "$REPOSITORY" ]; then
           if [ -f "$tree_ignore" ] && [ ! -L "$tree_ignore" ]; then
-            cp "$tree_ignore" "${out_dir}/ignorefile"
-            ignorefile="${out_dir}/ignorefile"
+            ignorefile="${config_dir}/caller.ignore"
+            cp "$tree_ignore" "$ignorefile"
             echo ".trivyignore of the calling repository is honoured, it hides:"
             grep -v '^[[:space:]]*$' "$tree_ignore" | head -n 100 | show trivyignore 100 || true
           elif [ -e "$tree_ignore" ] || [ -L "$tree_ignore" ]; then
@@ -164,26 +194,26 @@ runs:
         ulimit -f "$1" || exit 97
         export GOMEMLIMIT="$2"
         tmo=$3
-        shift 3
-        exec timeout "$tmo" "$@"
+        grace=$4
+        shift 4
+        exec timeout -k "$grace" "$tmo" "$@"
         WRAPPER
 
         run_scan() {
-          local dir=$1 output=$2 tmpdir=$3 ignore=$4
-          ignore_args=()
-          if [ -n "$ignore" ]; then
-            ignore_args=(--ignorefile "$ignore")
-          fi
-          mkdir -p "$tmpdir"
-          buildah run --network none --user 0:0 \
-            -v "${dir}:${dir}:ro" -v "${out_dir}:${out_dir}" -v "${tmpdir}:/tmp" -v "${DB_DIR}:${DB_DIR}:ro" \
-            --workingdir "$out_dir" "$CONTAINER" -- \
+          local dir=$1 key=$2 ignore=$3
+          local image_out="${out_dir}/${key}" tmpdir="${tmp_root}/${key}"
+          rm -rf "$image_out" "$tmpdir"
+          mkdir -p "$image_out" "$tmpdir"
+          timeout -k "$outer_grace" "$outer_timeout" \
+            buildah run --network none --user 0:0 \
+            -v "${dir}:${dir}:ro" -v "${config_dir}:${config_dir}:ro" -v "${image_out}:${image_out}" -v "${tmpdir}:/tmp" -v "${DB_DIR}:${DB_DIR}:ro" \
+            --workingdir "$image_out" "$scan_ctr" -- \
             bash -c "$wrapper" scan \
-            "$ulimit_kib" "$go_mem_limit" "$outer_timeout" \
+            "$ulimit_kib" "$go_mem_limit" "$inner_timeout" "$inner_grace" \
             trivy image --input "$dir" --config "$config" --cache-dir "$DB_DIR" --cache-backend memory \
             --skip-db-update --skip-java-db-update --skip-check-update --skip-version-check --offline-scan --disable-telemetry \
-            --scanners vuln --debug --format json --output "$output" --exit-code 0 --timeout "$trivy_timeout" \
-            ${ignore_args[@]+"${ignore_args[@]}"} > /dev/null
+            --scanners vuln --debug --format json --output "${image_out}/raw.json" --exit-code 0 --timeout "$trivy_timeout" \
+            --ignorefile "$ignore" > /dev/null
         }
 
         build_canary() {
@@ -209,19 +239,23 @@ runs:
         }
 
         run_canary() {
-          local canary_rc=0 family high
+          local canary_rc=0 family high canary_raw="${out_dir}/canary/raw.json"
           if ! build_canary; then
             echo "::error::trivy_image canary failed: the canary image could not be built"
             return 1
           fi
-          rm -f "$canary_raw" "$debug_log"
-          run_scan "${canary_dir}/image" "$canary_raw" "${tmp_root}/canary" "" 2> "$debug_log" || canary_rc=$?
+          rm -f "$debug_log"
+          if ! new_scanner canary; then
+            echo "::error::trivy_image canary failed: the scan container could not be created"
+            return 1
+          fi
+          run_scan "${canary_dir}/image" canary "$empty_ignore" 2> "$debug_log" || canary_rc=$?
+          drop_scanner
           read -r family high <<< "$(jq -r '[((.Metadata.OS // {}).Family // "none" | if type == "string" and test("^[A-Za-z0-9._-]{1,32}$") then . else "invalid" end), ([(.Results // [])[] | select(.Class == "os-pkgs") | (.Vulnerabilities // [])[] | select(.Severity == "HIGH" or .Severity == "CRITICAL")] | length)] | @tsv' "$canary_raw" 2> /dev/null || printf 'none\t0')"
           if ! [[ "$high" =~ ^[0-9]+$ ]]; then
             high=0
           fi
-          rm -rf "${canary_dir}/image" "${tmp_root}/canary"
-          rm -f "$canary_raw"
+          rm -rf "${canary_dir}/image" "${tmp_root}/canary" "${out_dir}/canary"
           if [ "$canary_rc" -ne 0 ] || [ "$family" != debian ] || [ "$high" -lt 1 ]; then
             show_failure
             rm -f "$debug_log"
@@ -264,6 +298,7 @@ runs:
         process_image() {
           local n=$1 ref=$2 index=$3 fetch_status=$4 fetch_reason=$5
           local dir="${images_dir}/${index}" part start scan_rc
+          local raw="${out_dir}/${index}/raw.json"
           part=$(printf '%s/%02d.json' "$parts_dir" "$n")
           img_status=error
           img_reason=""
@@ -291,11 +326,17 @@ runs:
             return 0
           fi
 
-          rm -f "$raw" "$debug_log"
+          rm -f "$debug_log"
+          if ! new_scanner "$index"; then
+            img_reason="scan failed"
+            write_part_error "$part" "$ref" "$img_reason"
+            return 0
+          fi
           start=$SECONDS
           scan_rc=0
-          run_scan "$dir" "$raw" "${tmp_root}/${index}" "$ignorefile" 2> "$debug_log" || scan_rc=$?
+          run_scan "$dir" "$index" "$ignorefile" 2> "$debug_log" || scan_rc=$?
           img_seconds=$((SECONDS - start))
+          drop_scanner
           img_rc=$scan_rc
           if [ "$scan_rc" -ne 0 ]; then
             show_failure
@@ -392,6 +433,13 @@ runs:
           fi
         fi
 
+        if [ -z "$precheck" ] && [ "$list_status" = ok ]; then
+          scanner_image=$(buildah inspect --type container --format '{{.FromImageID}}' "$CONTAINER" 2> /dev/null) || scanner_image=""
+          if ! [[ "$scanner_image" =~ ^(sha256:)?[0-9a-f]{64}$ ]]; then
+            precheck="cannot resolve the scanner image of the container"
+          fi
+        fi
+
         if [ -n "$precheck" ]; then
           blocked=1
           echo "::error::trivy_image did not run: ${precheck}"
@@ -424,8 +472,9 @@ runs:
             img_status=error
             img_reason="scan failed"
           }
-          rm -rf "${images_dir:?}/${index:?}" "${tmp_root:?}/${index:?}"
-          rm -f "$raw" "$debug_log"
+          drop_scanner
+          rm -rf "${images_dir:?}/${index:?}" "${tmp_root:?}/${index:?}" "${out_dir:?}/${index:?}"
+          rm -f "$debug_log"
           if [ "$img_status" = ok ]; then
             findings=$((findings + img_findings))
             gated=$((gated + img_gated))
