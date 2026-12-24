@@ -14,6 +14,7 @@ runs:
       shell: bash
       env:
         IMAGES: ${{ inputs.images }}
+        LC_ALL: C
       run: |
         set -euo pipefail
 
@@ -38,6 +39,7 @@ runs:
         count=0
         fetched=0
         total_declared=0
+        root_free_kib=$(df -Pk / 2> /dev/null | tail -n 1 | tr -s ' ' | cut -d' ' -f4) || root_free_kib=n/a
 
         write_list() {
           set +e
@@ -51,6 +53,12 @@ runs:
             '{status: $status, reason: $reason, line: $line, images: .}' "$entries" > "${list_file}.tmp" \
             && mv -f "${list_file}.tmp" "$list_file"
           rm -rf "$work_dir"
+          if [ "$list_status" = ok ]; then
+            if [ "$finished" -ne 1 ]; then
+              echo "::error::trivy_image fetch did not finish"
+            fi
+            exit 0
+          fi
         }
         trap write_list EXIT
 
@@ -273,5 +281,5 @@ runs:
           position=$n
         done
 
-        echo "fetch: images=${count} fetched=${fetched} total_size_bytes=${total_declared}"
+        echo "fetch: images=${count} fetched=${fetched} total_size_bytes=${total_declared} root_free_kib=${root_free_kib:-n/a}"
         finished=1
