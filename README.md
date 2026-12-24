@@ -75,10 +75,11 @@ To scan images, add this to the job above:
 Rules for `images-for-scan`:
 
 - Entries are `zot.homelab/<path>[:<tag>]@sha256:<digest>`, separated by spaces or new lines. Other registries are rejected. The tag is only a label: the image is pulled by `<path>@<digest>`.
-- At most 10 images (a repeated image counts once), 2 GiB compressed per image and 8 GiB in total. Only `linux/amd64`: from a multi-platform index the amd64 image is taken.
+- At most 10 images (a repeated image counts once), 2 GiB compressed per image and 8 GiB in total. From a multi-platform index the `linux/amd64` image is taken. The architecture of a single manifest is not checked, so an image of another architecture is scanned as it is.
 - An empty list, a bad entry or more than 10 images makes `trivy_image` an `error`, never a skip, and the job stays green unless a raise switch is set. With `disable-trivy-image: true` the list is ignored and a warning says so.
 - A failed image (`fetch failed`, `not a container image` such as a Helm chart or a signature, `no linux/amd64 image`, `too large`, `size mismatch`, `scan failed`, `timeout`, `java db required`, `invalid report`, `not an image artifact`, `skopeo missing`) makes `trivy_image` an `error` too, but the other images of the list are still scanned and counted. The reason per image is in the artifact and the log.
 - An image can take up to 5 minutes to download and 6 to scan: raise `timeout-minutes` for long lists.
+- Put a list of heavy images into a separate call with the other tools off: in a test run the pod peaked at 5.79 GB of its 6Gi memory limit.
 
 ## How the gate works
 
@@ -100,12 +101,12 @@ The artifact is kept for 7 days and has `gitleaks.json`, `kics/kics.json`, `chec
 
 - The workflow runs only on `push`, `pull_request`, `workflow_dispatch`, `schedule` and `merge_group`; any other event fails it. Fork pull requests get no secrets, so guard the job as in the example.
 - Zot credentials exist only while the images are pulled (scanner images and `images-for-scan`) and the host `trivy` downloads the DB, and are removed before the scans. The list takes only Zot, so the credentials never go anywhere else.
-- A scanner container mounts the workspace read-only and its own output directory, nothing else. It is not isolated otherwise, see Limitations.
+- The `gitleaks`, `kics`, `checkov` and `trivy fs` containers mount the workspace read-only and their own output directory read-write, `trivy fs` also the DB and its canary directory read-only. `trivy image` does not get the workspace: each image and the canary are scanned in a new container with the image directory, the DB and the trivy config with the ignore file read-only, an output directory and a `/tmp` of that image read-write. A container is not isolated otherwise, see Limitations.
 - `.checkov.yaml` and `kics.config` of the scanned repository are ignored: they can run code or swap the queries. `.gitleaks.toml` is honoured.
 - Inline suppressions (`#checkov:skip`, `# kics-scan ignore-line`, `gitleaks:allow`) work, so review them like code.
 - `trivy fs` scans offline: the DB (about 1.8 GB unpacked) is downloaded by `trivy` on the runner host, which must have it installed, before the logout from the Zot mirror, or from the public registry only when the mirror download fails or its DB is unusable. The DB signature is not checked. `trivy.yaml` of the scanned repository is ignored, its `.trivyignore` is honoured and hides findings silently, so put it under CODEOWNERS.
 - Scanning a repository you do not control through `repository` is best effort: the scanners still parse its files.
-- The images of `images-for-scan` are never run or unpacked on the host. They are saved as compressed OCI directories before the logout and `trivy image` reads them from disk, with the DB from the host. The list is set by the calling workflow, not by the scanned tree or the pull request.
+- The images of `images-for-scan` are never run or unpacked on the host. They are saved as compressed OCI directories before the logout and `trivy image` reads them from disk, with the DB from the host. The list is not derived from the scanned files. In a `pull_request` run from the same repository the pull request sets both the list and `.trivyignore`.
 - The `.trivyignore` of the calling repository is applied to image scans and hides findings silently, so put it under CODEOWNERS. It is not applied when `repository` is set.
 
 ## Image pins
@@ -120,7 +121,7 @@ The defaults are `zot.homelab/golden/<tool>:<date>-<sha>@sha256:<digest>` in `.g
 - `trivy fs` does not read JAR, WAR and EAR files and reads `pom.xml` without its parent and BOM, so those parts count as `incomplete`.
 - `trivy image` does not support Java: an image with a JAR file fails the scan, so that image is `error` with the reason `java db required`.
 - Signatures of the images in `images-for-scan` are not verified. A forged image can hide its packages: `ok` with 0 recognised packages gives a warning and is not proof that the image is clean.
-- `trivy image` takes only `linux/amd64` images from Zot, at most 10 per call.
+- `trivy image` takes images only from Zot, at most 10 per call, and is meant for `linux/amd64`.
 - `image-build.yml` of `golden-images` gates at build time with `.trivyignore` and `--ignore-unfixed`. `trivy image` rescans the pinned image against a fresh DB, so a golden image can have `gated > 0` after a green build.
 - `ci-templates/security.yml` also runs `trivy fs` (vulnerabilities, secrets, misconfigurations): call one of the two workflows, not both.
 - Only public repositories can be scanned through `repository`. A monorepo sub directory cannot be scanned alone.
